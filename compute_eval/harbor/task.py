@@ -241,7 +241,7 @@ def optimize_instruction(problem: Problem) -> str:
     initial correctness.
     """
     return (
-        f"{problem.prompt}\n\n"
+        f"{problem.render_prompt()}\n\n"
         f"Build command:\n{problem.build_command}\n\n"
         f"Test command:\n{problem.test_command}\n\n"
         f"Benchmark command:\n{problem.benchmark_command}\n\n"

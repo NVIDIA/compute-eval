@@ -1,5 +1,61 @@
 # Changelog
 
+## 2026.3
+
+### Dataset
+
+- **705 problems** (up from 591), now organized into 19 groups (up from 9). Every problem in 2026.2 is also in 2026.3
+- Added **114 applied GPU engineering problems** in 10 new task-family groups — `llm` (23), `deep-learning` (17), `audio` (12), `data-graphs` (11), `hpc` (11), `classic-ml` (10), `recsys` (9), `vision-robotics` (9), `bio` (8), and `security` (4). Each is a full job from its field rather than an exercise in one CUDA API; most are **optimization** problems (make a correct starter faster), and each sets a required speedup over a reference implementation. They need a GPU with compute capability 10.0 or newer, and their speed targets are calibrated on the NVIDIA RTX PRO 6000 Blackwell Server Edition
+- Introduced the **default selection**: the problems a run uses when it names no groups. 2026.3's default selection is the 139 problems in the 10 new groups plus `cutlass` and `cute-dsl`. The 566 problems in the other groups remain in the release and run with `--all_groups` (`--all-groups` for `harbor` and `compute_eval_harbor_export`) or `--include`. Releases before 2026.3 declare no default selection and still run every problem
+- Defined the **ComputeEval score**: a model's result on a release's default selection, which is curated for each release to measure current GPU engineering ability at a practical cost. Results on other selections are not ComputeEval scores, and ComputeEval scores compare only within a release
+- The default selection is declared in each release's `metadata.json` (`default_selection`), so changing it in a future release needs no harness update. On HuggingFace, a config named after a release (`default` for the current one) holds its default selection, as `--release` does in the harness, and a new `-all` config (`all` for the current release) holds every problem; `eval.yaml` gains matching `compute_eval_all` and `compute_eval_2026_3_all` tasks
+- The current release is also published under `data/archive/<release>/`, and each release is tagged on HuggingFace
+- A problem's group, and a release's default selection, never change once a release ships
+
+### Evaluation Harness
+
+- **Breaking:** commands load the release's default selection unless told otherwise. For 2026.3, pass `--all_groups` (or `--all-groups`) to run every problem, as earlier harnesses did
+- Added `--include`, `--exclude`, and `--all-groups` to `compute_eval_harness harbor generate` and `harbor optimize`, and `--exclude` and `--all-groups` to `compute_eval_harbor_export` (whose `--group` is now also spelled `--include`). Added `all_groups` to `generate_samples`. `--exclude` now removes groups from the default selection, or from every problem with `--all-groups`
+- Runs that do not use the default selection add `-all` or `-groups-<hash>` after the release in their output names. Solutions archives, evaluation output, Harbor telemetry, and exported tasks record how their problems were chosen, and `harbor --resume` refuses to mix selections
+- If a release declares its default selection in a form the harness cannot read, `generate_samples` runs every problem and warns that the result is not a ComputeEval score; `harbor` and `compute_eval_harbor_export` stop before doing any work
+- `--release` now always loads that exact release, even after a newer release ships. Previously, naming the current release loaded whatever was current at download time
+- Omitting `--release` loads the current release
+- Added `--hf_revision` (`--hf-revision` for `harbor` and `compute_eval_harbor_export`): pin the HuggingFace dataset to a commit hash, branch, or tag for bit-exact reproducibility
+- The harness no longer has a built-in list of releases or groups, so it loads releases and groups published after it was installed
+- `ReleaseVersion` is now an alias for `str`; its enum members (such as `ReleaseVersion.V2026_2`) are gone. Use release names such as `"2026-2"`
+- `ValidGroup` now accepts any well-formed group name; the groups this version knows are listed in `KNOWN_GROUPS`
+- `generate_samples` no longer loads `data/releases/<release>-problems.tar.gz` from the working directory in place of HuggingFace unless `problems_datapack_dir` is set
+- Added `min_gpu_memory_gib`: a problem can declare the smallest total GPU memory its tests need. The evaluator and `compute_eval_harbor_export` skip it on a GPU with less, as they do for `compute_capability`; GPU detection now also reads each GPU's total memory
+- Added **speed targets**: a problem can set `required_speedup` and refer to it in its prompt as `{{REQUIRED_SPEEDUP}}`. Graded solutions for such problems report `performance_status` and `performance_passed`, and evaluation output counts them under `performance_outcomes`, with or without `--profile_mode`. `passed` and pass@k still measure correctness only
+- Solutions can delete context files: deletions are recorded in `deleted_files`, so evaluation and Harbor grading rebuild the same workspace. Solutions that write into or delete a hidden test's directory fail validation
+- Harbor agent instructions now name the build command as the grader's and ask agents not to inspect private grader files or state
+- Fixed concurrent access and a callback lifetime bug in the CUPTI profiler
+- Added the `codex`, `grok-build`, `cursor-cli` and `pi` agents to `compute_eval_harness harbor`, each run from a CLI pinned in its `docker/harbor-agent` image stage, plus `--reasoning-effort` and `--api-style` (Pi custom endpoints)
+
+### Generation
+
+- **One-shot generation (`generate_samples`) now runs every problem, including the 2026.3 problems whose solutions span several files.** All problems share one prompt format, `compute-eval-full-file-v2` (was `compute-eval-full-file-v1`): the model returns one fenced block per file, labelled with its path. For single-file problems only the instruction, the system prompt and, for 112 problems, the order of context files change, and answers the v1 parser accepted still parse the same way. See [Answer format and long prompts](https://github.com/NVIDIA/compute-eval#answer-format-and-long-prompts)
+- Large data files in `context/` are replaced in one-shot prompts by a one-line note (four 2026.3 problems)
+- Added `max_prompt_chars` (default 400000). A prompt that is too long for it, or for the model's context window, becomes a failed sample with a `failure_reason` instead of stopping the run
+- Added request settings `request_timeout`, `stream`, `max_retries`, `client_max_retries`, and an empty `stop` list. Their defaults keep requests unchanged
+- Added `on_provider_error: record`: a request that fails for good becomes a failed sample, and rerunning with the same `--temp_dir` requests it again. The default, `abort`, still stops the run
+- Added `record_metadata`, which stores model, request settings, token usage and timing with each answer
+- Answers are saved as they arrive, so a stopped or killed run resumes without losing any
+- The end-of-run summary counts parse results, output-limit stops, prompt failures and provider errors. Answers cut off without a length signal record `truncated_without_length_signal`
+- Credentials in provider error messages are redacted
+
+### Packaging
+
+- Requires `tree-sitter-language-pack` 2.x
+- Raised the minimum versions of `litellm` (1.104.0), `python-dotenv` (1.2.2), and `requests` (2.33.0) to clear known vulnerabilities
+- Ships `SECURITY.md`
+
+### Compatibility
+
+- Harnesses up to 2026.2.1 cannot read data published from 2026.3 on, for any release. Upgrade to 2026.3 to keep running any release, including `--release 2026-2`
+
+---
+
 ## 2026.2.1
 
 Code-only release; no dataset changes.

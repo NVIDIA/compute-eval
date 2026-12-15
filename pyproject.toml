@@ -1,6 +1,6 @@
 [project]
 name = "nvidia-compute-eval"
-version = "2026.2.1"
+version = "2026.3"
 description = "Library for evaluating Large Language Models on CUDA code"
 readme = "README.md"
 authors = [
@@ -19,18 +19,18 @@ eval = [
     "numpy~=2.1.0",
     "tqdm>=4.67.1",
     "tree-sitter>=0.25.2",
-    "tree-sitter-language-pack>=0.10.0",
+    "tree-sitter-language-pack>=2.0.0,<3",
 ]
 gen = [
     "anthropic>=0.72.0",
     "openai>=2.6.1",
-    "python-dotenv>=1.2.1",
-    "requests>=2.32.5",
+    "python-dotenv>=1.2.2",
+    "requests>=2.33.0",
     "tqdm>=4.67.1",
     "fire>=0.7.1",
     "pyyaml>=6.0",
     "harbor==0.25.0",
-    "litellm>=1.83.14",
+    "litellm>=1.104.0",
     "nvidia-ml-py>=12.560.30",
     "psutil>=6.0.0",
 ]

@@ -13,6 +13,19 @@ class GpuInfo:
     num_gpus: int
     compute_capability: tuple[int, int] | None
     is_datacenter_gpu: bool
+    #: Total memory of the first GPU in MiB, or None when it is not known.
+    memory_mib: int | None = None
+
+
+#: nvidia-smi query that parse_gpu_info reads (one CSV line per GPU).
+GPU_QUERY_ARGS = ["--query-gpu=compute_cap,name,memory.total", "--format=csv,noheader"]
+
+
+def has_enough_gpu_memory(min_gpu_memory_gib: float | None, gpu: GpuInfo | None) -> bool:
+    """False only when the GPU's total memory is known and below the problem's minimum."""
+    if min_gpu_memory_gib is None or gpu is None or gpu.memory_mib is None:
+        return True
+    return gpu.memory_mib >= min_gpu_memory_gib * 1024
 
 
 # noinspection PyBroadException
@@ -92,12 +105,19 @@ def parse_gpu_info(output: str) -> GpuInfo | None:
 
     # Parse first GPU (primary)
     first_line = lines[0]
-    parts = [p.strip() for p in first_line.split(",", 1)]
+    parts = [p.strip() for p in first_line.split(",")]
 
-    if len(parts) != 2:
+    if len(parts) < 2:
         return None
 
-    cc_str, gpu_name = parts
+    # A third column is memory.total ("48895 MiB", or "[N/A]" on integrated GPUs).
+    memory_mib = None
+    if len(parts) >= 3:
+        memory = re.fullmatch(r"(\d+)(?:\s*MiB)?", parts[-1])
+        memory_mib = int(memory.group(1)) if memory else None
+        parts = parts[:-1]
+
+    cc_str, gpu_name = parts[0], ", ".join(parts[1:])
 
     # Parse compute capability (e.g., "8.0" -> (8, 0))
     try:
@@ -112,4 +132,5 @@ def parse_gpu_info(output: str) -> GpuInfo | None:
         num_gpus=num_gpus,
         compute_capability=compute_capability,
         is_datacenter_gpu=is_datacenter,
+        memory_mib=memory_mib,
     )

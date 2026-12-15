@@ -10,7 +10,7 @@ from compute_eval import EvaluatorRuntime, EvaluatorRuntimeResult
 from compute_eval.data.data_model import Problem
 from compute_eval.evaluation.evaluators import SolutionEvaluator
 from compute_eval.evaluation.profilers import PerformanceProfiler
-from compute_eval.utils.eval_utils import GpuInfo, get_nvcc_version, parse_gpu_info, parse_semver
+from compute_eval.utils.eval_utils import GPU_QUERY_ARGS, GpuInfo, get_nvcc_version, parse_gpu_info, parse_semver
 
 
 class GpuPool:
@@ -148,7 +148,7 @@ def _get_gpu_info_local() -> GpuInfo | None:
         if _gpu_info is None:
             try:
                 result = subprocess.run(
-                    ["nvidia-smi", "--query-gpu=compute_cap,name", "--format=csv,noheader"],
+                    ["nvidia-smi", *GPU_QUERY_ARGS],
                     capture_output=True,
                     text=True,
                     check=True,

@@ -9,12 +9,17 @@ namespace ProfileWrapper {
 // callback, or 0 if the push had no extractable message and therefore did not call
 // cuptiActivityPushExternalCorrelationId. The pop callback uses this to decide
 // whether to call the corresponding CUPTI pop, keeping the two stacks in sync.
-static thread_local std::vector<uint32_t> s_push_stack;
+static std::vector<uint32_t>& GetPushStack() {
+    // NVTX callbacks may run from CUDA/global destructors after TLS destructors.
+    // Keep this thread's callback stack alive for the rest of the process, too.
+    static thread_local auto* stack = new std::vector<uint32_t>;
+    return *stack;
+}
 
 static void push_correlation(const std::string& message, bool has_message) {
     if (has_message && !message.empty()) {
         uint32_t parent_id = 0;
-        for (auto it = s_push_stack.rbegin(); it != s_push_stack.rend(); ++it) {
+        for (auto it = GetPushStack().rbegin(); it != GetPushStack().rend(); ++it) {
             if (*it != 0) { parent_id = *it; break; }
         }
 
@@ -22,7 +27,7 @@ static void push_correlation(const std::string& message, bool has_message) {
         ProfilerState::RegisterExternalId(external_id, message, parent_id);
         cuptiActivityPushExternalCorrelationId(
             CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, external_id);
-        s_push_stack.push_back(external_id);
+        GetPushStack().push_back(external_id);
 
         if (parent_id != 0) {
             std::string parent_name = ProfilerState::GetNvtxNameForExternalId(parent_id);
@@ -31,14 +36,14 @@ static void push_correlation(const std::string& message, bool has_message) {
             }
         }
     } else {
-        s_push_stack.push_back(0);
+        GetPushStack().push_back(0);
     }
 }
 
 static void pop_correlation() {
-    if (!s_push_stack.empty()) {
-        uint32_t pushed_id = s_push_stack.back();
-        s_push_stack.pop_back();
+    if (!GetPushStack().empty()) {
+        uint32_t pushed_id = GetPushStack().back();
+        GetPushStack().pop_back();
         if (pushed_id != 0) {
             uint64_t popped_id;
             cuptiActivityPopExternalCorrelationId(
@@ -118,7 +123,7 @@ void CUPTIAPI NvtxCallbackHandler(void* userdata,
         if (is_launch) {
             // Scan the thread-local stack for the innermost active external_id
             uint32_t active_id = 0;
-            for (auto it = s_push_stack.rbegin(); it != s_push_stack.rend(); ++it) {
+            for (auto it = GetPushStack().rbegin(); it != GetPushStack().rend(); ++it) {
                 if (*it != 0) { active_id = *it; break; }
             }
             if (active_id != 0) {

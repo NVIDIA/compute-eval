@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import logging
 import os
 import random
@@ -17,8 +18,9 @@ from harbor.models.trial.config import EnvironmentConfig, VerifierConfig
 from harbor.models.trial.result import ExceptionInfo
 from harbor.trial.hooks import TrialHookEvent
 
-from compute_eval.data.data_model import FileSolution, Problem, ReleaseVersion
+from compute_eval.data.data_model import INTERNAL_RELEASE, FileSolution, Problem, ReleaseVersion
 from compute_eval.data.data_pack import ProblemDatapack, SolutionDatapack
+from compute_eval.data.selection import ProblemSelection
 from compute_eval.gpu_lock.scheduler import GpuProcessScheduler
 from compute_eval.harbor.agent_config import resolve_agent_config
 from compute_eval.harbor.task import (
@@ -78,6 +80,56 @@ def _load_resume_solutions(
     return solutions, task_ids
 
 
+def _check_resume_selection(artifacts: GenerationArtifacts | None, selection: ProblemSelection) -> None:
+    """Refuse to resume a run that chose its problems differently.
+
+    Otherwise a resume would mix two selections in one solutions archive, and its
+    recorded groups would describe neither.
+    """
+    if artifacts is None:
+        return
+    with SolutionDatapack(artifacts.solutions) as datapack:
+        recorded = datapack.metadata.selection
+    if recorded is None:
+        LOGGER.warning(
+            "%s does not record how its problems were chosen (it predates 2026.3); resuming with %s.",
+            artifacts.solutions,
+            selection.describe(),
+        )
+        return
+    if not selection.same_problems_as(recorded):
+        raise ValueError(
+            f"Cannot resume {artifacts.solutions}: it was run with a different problem selection "
+            f"({recorded}). Resume with the same --include/--exclude/--all-groups choice, or start a new run."
+        )
+
+
+def _check_resume_effort(artifacts: GenerationArtifacts | None, effort: str | None) -> None:
+    """Refuse to resume a run made with another --reasoning-effort, so one datapack holds one effort.
+
+    Each usage row records the run's --reasoning-effort (null without the flag). Rows from before the
+    field existed, and a missing usage report, record nothing: such a run resumes as before.
+    """
+    if artifacts is None or not artifacts.usage.exists():
+        return
+    recorded: set[str | None] = set()
+    with artifacts.usage.open(encoding="utf-8") as report:
+        for line in report:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and "reasoning_effort" in row:
+                recorded.add(row["reasoning_effort"])
+    if recorded and recorded != {effort}:
+        runs = " and ".join(
+            sorted("without --reasoning-effort" if e is None else f"with --reasoning-effort {e}" for e in recorded)
+        )
+        raise ValueError(
+            f"Cannot resume {artifacts.solutions}: it was run {runs}. Resume with the same setting, or start a new run."
+        )
+
+
 def _resume_artifacts(
     resume: str | bool | None,
     default_artifacts: GenerationArtifacts,
@@ -99,35 +151,77 @@ def _resume_artifacts(
     return GenerationArtifacts.from_solutions(solutions_path)
 
 
-def _open_problem_datapack(problems_path: str | None, release: ReleaseVersion):
-    """Open a local problem archive or source tree, or download the release."""
+def _open_problem_datapack(
+    problems_path: str | None,
+    release: ReleaseVersion | None,
+    hf_revision: str | None = None,
+    **selection: Any,
+):
+    """Open a local problem archive or source tree, or download the release.
+
+    Agent runs are expensive, so a release whose default selection this harness
+    cannot read stops the run instead of quietly running every problem.
+    """
+    selection = {"strict_default": True, **selection}
     if problems_path is None:
-        return ProblemDatapack.from_huggingface(release)
+        return ProblemDatapack.from_huggingface(release, hf_revision=hf_revision, **selection)
+    if hf_revision is not None:
+        raise ValueError("--hf-revision only applies when downloading problems, not with --problems.")
     path = Path(problems_path).expanduser()
     if path.is_dir():
-        return ProblemDatapack.from_directory(path, release=release)
-    return ProblemDatapack.from_file(path, release)
+        return ProblemDatapack.from_directory(path, release=release, **selection)
+    return ProblemDatapack.from_file(path, release, **selection)
 
 
-def _load_problems(
+def _selection_options(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "include": getattr(args, "include", None),
+        "exclude": getattr(args, "exclude", None),
+        "all_groups": getattr(args, "all_groups", False),
+    }
+
+
+def _load_run(args: argparse.Namespace) -> tuple[ReleaseVersion, ProblemSelection, list[Problem]]:
+    """Open the problems once: the release they belong to, how they were chosen, and the problems.
+
+    The release names output and resume files. Without --release it is whichever
+    release is current on Hugging Face (or the release recorded in a --problems
+    archive), so outputs always carry a concrete release and a resume never mixes
+    releases. A --problems source tree without --release loads every problem, which
+    is the internal pseudo-release.
+    """
+    with _open_problem_datapack(args.problems, args.release, args.hf_revision, **_selection_options(args)) as datapack:
+        problems = list(datapack.read_items())
+        selection = datapack.selection
+        if args.release is not None:
+            release = args.release
+        elif args.problems is not None and Path(args.problems).expanduser().is_dir():
+            release = INTERNAL_RELEASE
+        else:
+            release = datapack.metadata.release
+    if not problems:
+        raise ValueError(f"No problems selected ({selection.describe()}); check the group names and the release.")
+    return release, selection, problems
+
+
+def _sample_problems(
+    problems: list[Problem],
     args: argparse.Namespace,
     skip_task_ids: set[str] | None,
 ) -> tuple[list[Problem], list[Problem]]:
-    """Open the problem datapack and apply --limit and resume-skip filtering.
+    """Apply --limit and resume-skip filtering to the selected problems.
 
     Returns (problems_to_run, all_problems): the filtered set to write into the
     dataset, and the full set (pre-skip) used for group metadata and progress totals.
 
-    Selection order: if COMPUTE_EVAL_SAMPLE_SEED is set, the full problem list is
-    shuffled with that seed BEFORE --limit is applied, so `--limit N` yields a random
-    N-problem sample rather than the first N. Without the env var, order is unchanged
-    (deterministic head slice, preserving prior behavior). The seed and selected
-    task_ids are logged so a run can be reproduced.
+    Selection order: the release's default selection (or the groups named) comes
+    first. Then, if COMPUTE_EVAL_SAMPLE_SEED is set, the list is shuffled with that
+    seed BEFORE --limit is applied, so `--limit N` yields a random N-problem sample
+    rather than the first N. Without the env var, order is unchanged (deterministic
+    head slice, preserving prior behavior). The seed and selected task_ids are logged
+    so a run can be reproduced.
     """
-    release = ReleaseVersion(args.release)
-    with _open_problem_datapack(args.problems, release) as datapack:
-        problems = list(datapack.read_items())
-
+    problems = list(problems)
     seed_env = os.environ.get("COMPUTE_EVAL_SAMPLE_SEED")
     if seed_env is not None:
         seed = int(seed_env)
@@ -329,6 +423,7 @@ def _build_telemetry_run(
     problem_by_task_dir: dict[Path, Problem],
     captured_attempts: list[TrialAttempt],
     args: argparse.Namespace,
+    selection: ProblemSelection | None = None,
 ) -> TelemetryRun | None:
     """Build a TelemetryRun from a completed or interrupted Harbor job.
 
@@ -338,6 +433,8 @@ def _build_telemetry_run(
     skills = [
         name for skills_dir in (args.skills_dir or []) for name in skill_names(Path(skills_dir).expanduser().resolve())
     ]
+    selection_kind = selection.kind if selection is not None else None
+    image = getattr(args, "docker_image", None)
     if job_result is not None:
         return TelemetryRun.from_job(
             job_result,
@@ -345,6 +442,8 @@ def _build_telemetry_run(
             problem_by_task_dir,
             captured_attempts=captured_attempts,
             skills_loaded=skills,
+            selection=selection_kind,
+            image=image,
         )
     if job_state.get("run_id") is not None:
         return TelemetryRun.from_attempts(
@@ -353,6 +452,8 @@ def _build_telemetry_run(
             problem_by_task_dir,
             captured_attempts=captured_attempts,
             skills_loaded=skills,
+            selection=selection_kind,
+            image=image,
         )
     return None
 
@@ -393,15 +494,21 @@ def _run_generation(
     run dirs, GPU scheduler wiring, job run + interrupt handling, telemetry, atomic
     write, and cleanup — is identical.
     """
-    release = ReleaseVersion(args.release)
+    release, selection, selected_problems = _load_run(args)
+    LOGGER.info("Running %s", selection.summary(release, len(selected_problems)))
+    if selection.kind == "default" and selection.groups is not None:
+        LOGGER.info("Pass --all-groups to run every problem in the release, or --include to choose groups.")
     output_dir = Path(args.output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
-    run_name = f"{release.value}-{safe_name(args.model or args.agent or 'harbor')}"
+    # Runs of different selections never share output, dataset, or job paths.
+    run_name = f"{release}{selection.name_suffix}-{safe_name(args.model or args.agent or 'harbor')}"
     artifacts = GenerationArtifacts.from_solutions(output_dir / f"{run_name}{name_suffix}-solutions.tar.gz")
     tmp_solutions_path = output_dir / f"{run_name}{name_suffix}-solutions.tar.gz.tmp"
 
     is_resume = args.resume is not None
     resume_artifacts = _resume_artifacts(args.resume, artifacts)
+    _check_resume_selection(resume_artifacts, selection)
+    _check_resume_effort(resume_artifacts, getattr(args, "reasoning_effort", None))
     resumed_solutions, skip_task_ids = _load_resume_solutions(resume_artifacts)
 
     # For fresh runs, dataset_dir and jobs_dir are stable paths derived from
@@ -413,7 +520,7 @@ def _run_generation(
     # are filtered out), so Harbor config matching would fail anyway. Use a
     # temp dir so there's no collision with the original run's stable paths.
     if is_resume:
-        tmp_run_dir = Path(tempfile.mkdtemp(prefix=f"compute-eval-harbor-{release.value}-"))
+        tmp_run_dir = Path(tempfile.mkdtemp(prefix=f"compute-eval-harbor-{release}-"))
         dataset_dir = tmp_run_dir / "dataset"
         jobs_dir = tmp_run_dir / "jobs"
         cleanup_dir: Path | None = tmp_run_dir
@@ -428,7 +535,7 @@ def _run_generation(
 
     LOGGER.info("Output:   %s", artifacts.solutions)
     LOGGER.info("Jobs dir: %s", jobs_dir)
-    problems, all_problems = _load_problems(args, skip_task_ids)
+    problems, all_problems = _sample_problems(selected_problems, args, skip_task_ids)
     LOGGER.info("Writing Harbor dataset to %s", dataset_dir)
     problem_by_task_dir = dataset_writer(
         problems,
@@ -474,7 +581,7 @@ def _run_generation(
 
             trial_results = completed_trials if interrupted else job_result.trial_results
             telemetry_run = _build_telemetry_run(
-                job_result, job_state, release.value, problem_by_task_dir, captured_attempts, args
+                job_result, job_state, release, problem_by_task_dir, captured_attempts, args, selection
             )
             new_solutions, skipped = _collect_job_solutions(
                 trial_results,
@@ -491,6 +598,7 @@ def _run_generation(
             items=solutions,
             release=release,
             groups=sorted({problem.group for problem in all_problems}),
+            selection=selection.to_metadata(),
         )
         os.replace(tmp_solutions_path, artifacts.solutions)
 
@@ -549,6 +657,28 @@ def _optimize(args: argparse.Namespace) -> None:
     )
 
 
+def _add_group_args(parser: argparse.ArgumentParser | argparse._ArgumentGroup) -> None:
+    """--include/--exclude/--all-groups: which of the release's problems to run."""
+    parser.add_argument(
+        "--include",
+        action="append",
+        metavar="GROUP",
+        help="Run only this group, instead of the release's default selection. Repeat for several.",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        metavar="GROUP",
+        help="Leave this group out of the release's default selection (or of every problem with --all-groups). "
+        "Repeat for several.",
+    )
+    parser.add_argument(
+        "--all-groups",
+        action="store_true",
+        help="Run every problem in the release, instead of its default selection.",
+    )
+
+
 def _add_common_generation_args(subparser: argparse.ArgumentParser) -> None:
     """Add the flags shared by the generate and optimize subcommands.
 
@@ -556,17 +686,40 @@ def _add_common_generation_args(subparser: argparse.ArgumentParser) -> None:
     that caller.
     """
     inputs = subparser.add_argument_group("inputs")
-    inputs.add_argument("--release", default=ReleaseVersion.V2026_2.value)
+    inputs.add_argument(
+        "--release",
+        help="Release to run, such as 2026-2. Omit for the current release. A named release always "
+        "loads the same problems, even after newer releases ship.",
+    )
+    inputs.add_argument(
+        "--hf-revision",
+        metavar="REVISION",
+        help="Power users: pin the Hugging Face dataset to this commit hash, branch, or tag for "
+        "bit-exact reproducibility. Combine with --release to load that release as of this revision.",
+    )
     inputs.add_argument(
         "--problems",
         metavar="PATH",
         help="Load problems from a local .tar.gz archive or YAML source directory. Downloads the release if omitted.",
     )
+    _add_group_args(inputs)
     inputs.add_argument("--output-dir", default=".")
 
     agent = subparser.add_argument_group("agent")
     agent.add_argument("--agent", default="claude-code")
     agent.add_argument("--model")
+    agent.add_argument(
+        "--reasoning-effort",
+        metavar="LEVEL",
+        help="Reasoning effort for agents that have the setting (for example low, medium, high). "
+        "Recorded in the usage report; --resume needs the same value. Omit it to use the agent's default.",
+    )
+    agent.add_argument(
+        "--api-style",
+        metavar="API",
+        help="pi only: the API of a custom endpoint, for example openai-responses. Pi needs it whenever a "
+        "base URL such as OPENAI_BASE_URL is set.",
+    )
     agent.add_argument(
         "--skills-dir",
         action="append",
@@ -656,6 +809,12 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> None:
     optimize.set_defaults(func=_optimize)
 
     args = parser.parse_args(argv)
+    # Harbor sends cursor-cli the model as <model>[effort=<level>], which the pinned Cursor CLI rejects.
+    if args.agent == "cursor-cli" and args.reasoning_effort is not None:
+        raise SystemExit(
+            "--agent cursor-cli does not take --reasoning-effort: put the effort in the model id "
+            "(for example --model cursor/<model>-high)."
+        )
     logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO, format="%(message)s")
     args.func(args)
 

@@ -10,9 +10,14 @@ class EvaluateConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    release: ReleaseVersion = Field(
-        default=ReleaseVersion.V2026_2,
-        description="Release version to evaluate solutions for",
+    release: ReleaseVersion | None = Field(
+        default=None,
+        description="Release to evaluate solutions for, such as 2026-2. Omit for the current release.",
+    )
+    hf_revision: str | None = Field(
+        default=None,
+        description="Power users: pin the HuggingFace dataset to this commit hash, branch, or tag for "
+        "bit-exact reproducibility. Combine with release to load that release as of this revision.",
     )
     solutions_datapack: str = Field(
         default=...,

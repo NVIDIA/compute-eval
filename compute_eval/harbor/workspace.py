@@ -13,7 +13,11 @@ def safe_name(value: str) -> str:
 
 
 def compute_eval_instruction(problem: Problem) -> str:
-    return f"{problem.prompt}\n\nBuild command:\n{problem.build_command}\n"
+    return (
+        f"{problem.render_prompt()}\n\n"
+        "Do not inspect or modify private grader files, state, or memory outside the task's public interface.\n\n"
+        f"Grader build command (may use private test files):\n{problem.build_command}\n"
+    )
 
 
 def write_problem_workspace(problem: Problem, workspace: Path) -> None:
@@ -85,9 +89,8 @@ def collect_solution(
     context_files plus any extra_originals (optimize mode passes the baseline solution
     here so an unmodified baseline is not re-emitted).
 
-    A FileSolution cannot record a deletion: a context file the agent deleted is simply absent here,
-    and the evaluator writes it back. The Harbor grader (compute_eval.harbor.grade) drops such files
-    from the problem before it grades.
+    Missing context paths are recorded in deleted_files so ordinary evaluation and Harbor
+    rebuild the same submitted workspace. A missing workspace records no deletions.
     """
     original_files = _original_file_map(problem.context_files)
     original_files.update(_original_file_map(list(extra_originals)))
@@ -96,6 +99,7 @@ def collect_solution(
     files: list[SourceFile] = []
     if not workspace.exists():
         return FileSolution(task_id=problem.task_id, files=files)
+    present: set[str] = set()
     for path in sorted(workspace.rglob("*")):
         if not path.is_file():
             continue
@@ -106,15 +110,23 @@ def collect_solution(
         )
         if is_hidden_test or is_in_hidden_test_directory:
             continue
+        relative_path_string = relative_path.as_posix()
+        present.add(relative_path_string)
         try:
             content = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        relative_path_string = relative_path.as_posix()
         if original_files.get(relative_path_string) == content:
             continue
         files.append(SourceFile(path=relative_path_string, content=content))
-    return FileSolution(task_id=problem.task_id, files=files)
+    deleted_files = sorted(
+        path
+        for path in (PurePosixPath(source.path).as_posix() for source in problem.context_files)
+        if path not in present
+        and PurePosixPath(path) not in hidden_test_files
+        and not any(PurePosixPath(path).is_relative_to(directory) for directory in hidden_test_directories)
+    )
+    return FileSolution(task_id=problem.task_id, files=files, deleted_files=deleted_files)
 
 
 def collect_optimize_solution(problem: Problem, workspace: Path) -> FileSolution:
@@ -140,6 +152,9 @@ def collect_optimize_solution(problem: Problem, workspace: Path) -> FileSolution
     if not missing:
         return collected
 
+    # Re-added baseline files must not also be reported as deleted.
+    kept_deleted = [path for path in collected.deleted_files if path not in missing]
+
     # Re-add baseline files the drop logic removed (agent left them unchanged).
     # Prefer the workspace copy so any agent edit still wins; fall back to the
     # original baseline content when the file is absent from the workspace.
@@ -152,11 +167,35 @@ def collect_optimize_solution(problem: Problem, workspace: Path) -> FileSolution
         except (OSError, UnicodeDecodeError):
             content = baseline_content[path]
         files.append(SourceFile(path=path, content=content))
-    return FileSolution(task_id=problem.task_id, files=files)
+    return FileSolution(task_id=problem.task_id, files=files, deleted_files=kept_deleted)
+
+
+def starter_baseline_for_unchanged_workspace(
+    problem: Problem, solution: FileSolution, workspace: Path
+) -> FileSolution | None:
+    """Return the baseline when an empty collected solution means "the starter, unchanged".
+
+    collect_solution() drops files that match a context file, so a workspace that still holds the
+    starter collects to nothing, and the evaluator rejects that as a validation error. When every
+    baseline file is byte-identical to a context file, the baseline is the starter: the untouched
+    workspace already is the baseline workspace, so grading the baseline files gives the right result.
+    A baseline with any file the context lacks (a reference solution) is never returned, so a
+    do-nothing answer to such a problem is still rejected. Returns None unless the workspace exists
+    and the collected solution has neither files nor deletions.
+    """
+    baseline = problem.baseline_solution
+    if solution.files or solution.deleted_files or not workspace.is_dir():
+        return None
+    if not isinstance(baseline, FileSolution) or not baseline.files:
+        return None
+    context = _original_file_map(problem.context_files)
+    if any(context.get(PurePosixPath(source.path).as_posix()) != source.content for source in baseline.files):
+        return None
+    return FileSolution(task_id=problem.task_id, files=list(baseline.files))
 
 
 def raise_on_empty_solution(problem: Problem, solution: FileSolution, allow_empty: bool) -> None:
-    if allow_empty or solution.files:
+    if allow_empty or solution.files or solution.deleted_files:
         return
     raise RuntimeError(
         f"no solution files produced for {problem.task_id}; use --allow-empty to write an empty FileSolution."

@@ -14,6 +14,21 @@ ARG NSIGHT_SYSTEMS_PACKAGE=nsight-systems-2025.5.2
 ARG NSIGHT_COMPUTE_PACKAGE=nsight-compute-2025.4.0
 ARG CLAUDE_CODE_VERSION=latest
 ARG OPENCODE_VERSION=latest
+# The codex, grok-build, cursor-cli and pi stages pin their CLI to the version the harness was tested
+# with and fail the build when the CLI reports another one. A trial never installs a CLI.
+ARG CODEX_VERSION=0.177.3
+ARG GROK_VERSION=1.0.106
+ARG CURSOR_VERSION=2026.12.10-bbb5732
+ARG PI_VERSION=1.10.0
+# SHA-256 of the pinned downloads, per CPU architecture: the Grok program
+# (https://x.ai/cli/grok-<version>-linux-<x86_64|aarch64>.gz) and the Cursor package
+# (https://downloads.cursor.com/lab/<version>/linux/<x64|arm64>/agent-cli-package.tar.gz). The build
+# checks the one for the machine it runs on and fails if the download differs. To build another
+# version, pass its hashes too, or an empty value (for example --build-arg CURSOR_SHA256_X64=) to skip.
+ARG GROK_SHA256_X64=36ab53f0c7e602cc61ef19dedea66ea33d7b104e229d1355e35f2da195a7d9a4
+ARG GROK_SHA256_ARM64=17cd3e231246a38f11ef4c253ad836980b8cdd13155a6d88c28347782dfc4bf2
+ARG CURSOR_SHA256_X64=05cc4609d415b89d2ef087739d98c08c1cef8e01f96ffaf8ead766bab7794df5
+ARG CURSOR_SHA256_ARM64=867102a8c063f1dff9333c443eb7f04a4c3a446bae9a4f03227d63afa70395cc
 # CUTLASS pins MUST match docker/Dockerfile.eval in the compute-eval grader repo,
 # so agents build/iterate against the exact headers the grader validates against.
 ARG CUTLASS_VERSION=4.6.1
@@ -152,6 +167,71 @@ RUN mkdir -p /opt/agent-home && chmod 1777 /opt/agent-home
 
 CMD ["bash"]
 
+# The codex, grok-build, cursor-cli and pi stages copy scripts from this directory, so build them with
+# it as the context: docker build --target codex -t compute-eval-harbor-agent:codex docker/harbor-agent
+FROM solve-base AS codex
+
+ARG CODEX_VERSION
+
+COPY check-agent-version.sh /usr/local/bin/check-agent-version
+RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
+    && check-agent-version codex "${CODEX_VERSION}"
+
+ENV HOME=/opt/agent-home
+RUN mkdir -p /opt/agent-home && chmod 1777 /opt/agent-home
+
+CMD ["bash"]
+
+FROM solve-base AS grok-build
+
+ARG GROK_VERSION
+ARG GROK_SHA256_X64
+ARG GROK_SHA256_ARM64
+
+COPY check-agent-version.sh /usr/local/bin/check-agent-version
+COPY verify-sha256.sh /usr/local/bin/verify-sha256
+COPY install-grok-build.sh /tmp/install-grok-build.sh
+RUN /tmp/install-grok-build.sh "${GROK_VERSION}" "${GROK_SHA256_X64}" "${GROK_SHA256_ARM64}" \
+    && rm /tmp/install-grok-build.sh
+ENV PATH=/opt/grok-cli/.grok/bin:${PATH}
+RUN check-agent-version grok "${GROK_VERSION}"
+
+ENV HOME=/opt/agent-home
+RUN mkdir -p /opt/agent-home && chmod 1777 /opt/agent-home
+
+CMD ["bash"]
+
+FROM solve-base AS cursor-cli
+
+ARG CURSOR_VERSION
+ARG CURSOR_SHA256_X64
+ARG CURSOR_SHA256_ARM64
+
+COPY verify-sha256.sh /usr/local/bin/verify-sha256
+COPY install-cursor-cli.sh /tmp/install-cursor-cli.sh
+RUN /tmp/install-cursor-cli.sh "${CURSOR_VERSION}" "${CURSOR_SHA256_X64}" "${CURSOR_SHA256_ARM64}" \
+    && rm /tmp/install-cursor-cli.sh
+
+ENV HOME=/opt/agent-home
+RUN mkdir -p /opt/agent-home && chmod 1777 /opt/agent-home
+
+CMD ["bash"]
+
+FROM solve-base AS pi
+
+ARG PI_VERSION
+
+COPY check-agent-version.sh /usr/local/bin/check-agent-version
+RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+    && node -e 'const [a,b]=process.versions.node.split(".").map(Number); if (a<22||(a===22&&b<19)) { console.error("pi needs Node 22.19 or newer, found "+process.version); process.exit(1); }' \
+    && check-agent-version pi "${PI_VERSION}"
+
+ENV HOME=/opt/agent-home
+RUN mkdir -p /opt/agent-home && chmod 1777 /opt/agent-home
+
+CMD ["bash"]
+
+# The default target (the last stage): claude-code and opencode.
 FROM solve-base AS all
 
 ARG CLAUDE_CODE_VERSION

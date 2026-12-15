@@ -79,6 +79,13 @@ class TrialAttempt(TelemetryModel):
         return None
 
     @property
+    def reasoning_effort(self) -> str | None:
+        """The reasoning_effort option saved in the trial's agent config (set by --reasoning-effort)."""
+        kwargs = getattr(getattr(self.result.config, "agent", None), "kwargs", None) or {}
+        effort = kwargs.get("reasoning_effort")
+        return None if effort is None else str(effort)
+
+    @property
     def model_info(self) -> ModelInfo | None:
         return self.result.agent_info.model_info
 
@@ -91,6 +98,10 @@ class TrialAttempt(TelemetryModel):
 class TelemetryRun(TelemetryModel):
     run_id: UUID
     release: str
+    # How the run chose its problems: "default", "all" or "custom" (None before 2026.3).
+    selection: str | None = None
+    # The task image the run used (--docker-image).
+    image: str | None = None
     attempts: tuple[TrialAttempt, ...]
     skills_loaded: tuple[str, ...]
 
@@ -102,6 +113,8 @@ class TelemetryRun(TelemetryModel):
         problem_by_task_dir: dict[Path, Problem],
         captured_attempts: list[TrialAttempt] | None = None,
         skills_loaded: list[str] | None = None,
+        selection: str | None = None,
+        image: str | None = None,
     ) -> Self:
         attempts = list(captured_attempts or [])
         captured_ids = {attempt.result.id for attempt in attempts}
@@ -120,6 +133,8 @@ class TelemetryRun(TelemetryModel):
             problem_by_task_dir=problem_by_task_dir,
             attempts=attempts,
             skills_loaded=skills_loaded,
+            selection=selection,
+            image=image,
         )
 
     @classmethod
@@ -130,6 +145,8 @@ class TelemetryRun(TelemetryModel):
         problem_by_task_dir: dict[Path, Problem],
         captured_attempts: list[TrialAttempt],
         skills_loaded: list[str] | None = None,
+        selection: str | None = None,
+        image: str | None = None,
     ) -> Self:
         """Build from attempts alone (no JobResult) — for interrupted jobs."""
         return cls._build(
@@ -138,6 +155,8 @@ class TelemetryRun(TelemetryModel):
             problem_by_task_dir=problem_by_task_dir,
             attempts=list(captured_attempts),
             skills_loaded=skills_loaded,
+            selection=selection,
+            image=image,
         )
 
     @classmethod
@@ -148,6 +167,8 @@ class TelemetryRun(TelemetryModel):
         problem_by_task_dir: dict[Path, Problem],
         attempts: list[TrialAttempt],
         skills_loaded: list[str] | None,
+        selection: str | None = None,
+        image: str | None = None,
     ) -> Self:
         final_attempts: dict[str, int] = {}
         for attempt in attempts:
@@ -172,6 +193,8 @@ class TelemetryRun(TelemetryModel):
         return cls(
             run_id=run_id,
             release=release,
+            selection=selection,
+            image=image,
             attempts=tuple(contextualized_attempts),
             skills_loaded=tuple(skills_loaded or []),
         )
@@ -180,6 +203,7 @@ class TelemetryRun(TelemetryModel):
 class AttemptMetadata(TelemetryModel):
     run_id: UUID
     release: str
+    selection: str | None = None
     task_id: str | None
     trial_id: UUID
     trial_name: str
@@ -197,6 +221,7 @@ class AttemptMetadata(TelemetryModel):
         return cls(
             run_id=run.run_id,
             release=run.release,
+            selection=run.selection,
             task_id=attempt.problem.task_id if attempt.problem is not None else None,
             trial_id=attempt.result.id,
             trial_name=attempt.result.trial_name,
@@ -234,6 +259,9 @@ class UsageRecord(AttemptMetadata):
     token_usage_by_step: list[StepUsage] | None
     skills_loaded: list[str]
     tool_counts: dict[str, int] | None
+    # --reasoning-effort (None: the agent's default) and --docker-image. Rows written before have neither.
+    reasoning_effort: str | None = None
+    image: str | None = None
 
 
 class TraceManifestRecord(AttemptMetadata):

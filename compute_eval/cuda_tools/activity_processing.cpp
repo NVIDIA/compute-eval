@@ -14,6 +14,8 @@ void CUPTIAPI BufferRequested(uint8_t** buffer, size_t* size, size_t* maxNumReco
 
 void CUPTIAPI BufferCompleted(CUcontext ctx, uint32_t streamId, uint8_t* buffer,
                               size_t size, size_t validSize) {
+    // Serialize statistics updates, including references returned by ProfilerState.
+    std::lock_guard<std::mutex> lock(ProfilerState::GetActivityMutex());
     CUpti_Activity* record = nullptr;
 
     while (cuptiActivityGetNextRecord(buffer, validSize, &record) == CUPTI_SUCCESS) {

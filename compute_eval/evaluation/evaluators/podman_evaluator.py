@@ -10,7 +10,7 @@ from compute_eval import EvaluatorRuntime, EvaluatorRuntimeResult
 from compute_eval.data.data_model import Problem
 from compute_eval.evaluation.evaluators import SolutionEvaluator
 from compute_eval.evaluation.profilers import PerformanceProfiler
-from compute_eval.utils.eval_utils import GpuInfo, parse_gpu_info, parse_semver
+from compute_eval.utils.eval_utils import GPU_QUERY_ARGS, GpuInfo, parse_gpu_info, parse_semver
 
 # Registry and image tag are controlled by environment variables so the same
 # harness code can target different registries (local build, CI, NGC) without
@@ -143,11 +143,9 @@ class PodmanEvaluator(SolutionEvaluator):
 
     def evaluator_runtime(self, workdir: Path) -> EvaluatorRuntime:
         def _exec_fn(cmd: str, to_seconds: float, tag: str | None) -> EvaluatorRuntimeResult:
-            gpu_ctx = (
-                self.gpu_pool.hold(self.gpu_id)
-                if tag != "build" and self._profiler is not None
-                else contextlib.nullcontext()
-            )
+            # Every step but the build holds the GPU alone, as in the local evaluator: the
+            # correctness tests of many problems check GPU memory use and time limits.
+            gpu_ctx = self.gpu_pool.hold(self.gpu_id) if tag != "build" else contextlib.nullcontext()
 
             with gpu_ctx:
                 ec, out, timed_out = _run_in_container(
@@ -332,7 +330,7 @@ def _get_gpu_info(image_name: str) -> GpuInfo | None:
         # First try: direct nvidia-smi (works inside docker --gpus all)
         try:
             result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=compute_cap,name", "--format=csv,noheader"],
+                ["nvidia-smi", *GPU_QUERY_ARGS],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -357,8 +355,7 @@ def _get_gpu_info(image_name: str) -> GpuInfo | None:
                     "--cgroups=disabled",
                     image_name,
                     "nvidia-smi",
-                    "--query-gpu=compute_cap,name",
-                    "--format=csv,noheader",
+                    *GPU_QUERY_ARGS,
                 ],
                 capture_output=True,
                 text=True,
