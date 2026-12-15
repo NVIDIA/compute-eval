@@ -37,14 +37,18 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+import math
+import re
 from enum import Enum
 from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     TypeAdapter,
+    computed_field,
     model_serializer,
     model_validator,
 )
@@ -53,15 +57,29 @@ from compute_eval.data.metrics_data_model import PerformanceMetrics, ProcessTimi
 
 PROBLEM_SCHEMA_VERSION = 2
 SOLUTION_SCHEMA_VERSION = 1
+REQUIRED_SPEEDUP_PLACEHOLDER = "{{REQUIRED_SPEEDUP}}"
 
 
-class ReleaseVersion(str, Enum):
-    INTERNAL = "internal"
-    V2025_1 = "2025-1"
-    V2025_2 = "2025-2"
-    V2025_3 = "2025-3"
-    V2026_1 = "2026-1"
-    V2026_2 = "2026-2"
+#: A dataset release name, such as ``"2026-2"``. The harness deliberately keeps
+#: no list of releases: the published dataset is the source of truth for which
+#: releases exist and which one is current, so a harness never has to be
+#: updated just because a new dataset release shipped. Problems may name
+#: releases this harness has never heard of.
+ReleaseVersion = str
+
+#: Pseudo-release for the unreleased authoring tree: every problem, released or not.
+INTERNAL_RELEASE: ReleaseVersion = "internal"
+
+
+def validate_release_name(release: str) -> ReleaseVersion:
+    """Return ``release`` if it is shaped like a release name (``YYYY-N``) or ``internal``.
+
+    A format check for authoring tools, which catches typos when tagging problems.
+    It cannot say whether a release has been published; only the dataset knows that.
+    """
+    if release != INTERNAL_RELEASE and re.fullmatch(r"\d{4}-\d+", release) is None:
+        raise ValueError(f"Invalid release name {release!r}: expected YYYY-N (such as 2026-2) or {INTERNAL_RELEASE!r}")
+    return release
 
 
 class SourceFile(BaseModel):
@@ -69,7 +87,8 @@ class SourceFile(BaseModel):
     content: str
 
 
-#: Valid group names for categorizing problems by topic.
+#: The groups this harness knows about. Each problem belongs to exactly one group,
+#: and a problem's group never changes once it has shipped in a release.
 #:
 #: - cuda-runtime: CUDA Runtime & Execution Model (kernel launch, memory management,
 #:   streams, events, CUDA Graphs, cluster launch, occupancy)
@@ -83,7 +102,21 @@ class SourceFile(BaseModel):
 #: - cute-dsl: Python CuTe DSL layouts, tensors, atoms, and kernels
 #: - cudnn: cuDNN - Deep Neural Network library (convolutions, pooling,
 #:   normalization, activations using cuDNN Graph API)
-ValidGroup = Literal[
+#:
+#: Task-family groups, used by applied problems (first in release 2026.3). They name the
+#: kind of job a problem is, not the CUDA API it uses:
+#:
+#: - llm: language-model serving, decoding, sampling, KV cache, adapters, tokenizers
+#: - deep-learning: neural-network training pieces (losses, layers, optimizers)
+#: - recsys: recommendation, ranking, ads and retrieval
+#: - classic-ml: clustering, trees, Gaussian processes, MCMC, filters, statistics
+#: - audio: speech, audio and array signal processing
+#: - vision-robotics: vision, point clouds, ray tracing, perception, collision, dynamics
+#: - bio: genomics, sequence search and protein work
+#: - hpc: scientific and numerical simulation (physics, imaging, chemistry, quantum)
+#: - security: cryptography and rule or pattern matching for security alerts
+#: - data-graphs: graph analytics, database-style aggregation and joins, geospatial
+KNOWN_GROUPS: tuple[str, ...] = (
     "cuda-runtime",
     "cuda-kernels",
     "cccl",
@@ -93,7 +126,40 @@ ValidGroup = Literal[
     "cutlass",
     "cute-dsl",
     "cudnn",
-]
+    "llm",
+    "deep-learning",
+    "recsys",
+    "classic-ml",
+    "audio",
+    "vision-robotics",
+    "bio",
+    "hpc",
+    "security",
+    "data-graphs",
+)
+
+#: Names that can never be groups: the HuggingFace dataset uses them as config names.
+RESERVED_GROUP_NAMES = frozenset({"all", "default"})
+
+
+def validate_group_name(group: str) -> str:
+    """Return ``group`` if it is shaped like a group name (lowercase words joined by hyphens).
+
+    Like release names, groups are an open set: a dataset published after this
+    harness may use groups it has never heard of, and loading them must not fail.
+    Authoring tools check new problems against KNOWN_GROUPS instead.
+    """
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", group) is None:
+        raise ValueError(
+            f"Invalid group name {group!r}: expected lowercase words joined by hyphens, such as cuda-kernels"
+        )
+    if group in RESERVED_GROUP_NAMES:
+        raise ValueError(f"{group!r} is reserved and cannot be a group name")
+    return group
+
+
+#: A problem group, such as ``"cuda-kernels"``. Any well-formed name is accepted.
+ValidGroup = Annotated[str, AfterValidator(validate_group_name)]
 
 
 class Metadata(BaseModel):
@@ -159,7 +225,11 @@ class Problem(BaseModel):
     min_cuda_toolkit: str | None = None
     compute_capability: str | None = Field(default="8.0")
     requires_datacenter_gpu: bool = Field(default=False)
+    #: Smallest total GPU memory (GiB) the problem's tests need. The evaluator skips the problem on a GPU
+    #: with less memory, like a GPU below compute_capability. None means no requirement.
+    min_gpu_memory_gib: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     timeout_seconds: float | None = None
+    required_speedup: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     baseline_solution: Annotated["FileSolution | PatchSolution", Field(discriminator="type")] | None = None
 
@@ -171,6 +241,21 @@ class Problem(BaseModel):
 
         adapter = TypeAdapter(Annotated[CudaCppProblem | CudaPythonProblem, Field(discriminator="type")])
         return adapter.validate_python(data)
+
+    @model_validator(mode="after")
+    def _validate_prompt_speedup(self):
+        if REQUIRED_SPEEDUP_PLACEHOLDER in self.prompt and self.required_speedup is None:
+            raise ValueError("The REQUIRED_SPEEDUP prompt placeholder needs required_speedup")
+        return self
+
+    def render_prompt(self) -> str:
+        """Fill the optional speed target placeholder without interpreting code braces."""
+        if REQUIRED_SPEEDUP_PLACEHOLDER not in self.prompt:
+            return self.prompt
+        if self.required_speedup is None:
+            raise ValueError("The REQUIRED_SPEEDUP prompt placeholder needs required_speedup")
+        target = str(self.required_speedup).removesuffix(".0")
+        return self.prompt.replace(REQUIRED_SPEEDUP_PLACEHOLDER, target)
 
     @model_serializer(mode="wrap", when_used="json")
     def _serialize_model(self, serializer, info):
@@ -229,6 +314,8 @@ class FileSolution(Solution):
     type: Literal["file"] = "file"
 
     files: list[SourceFile] = Field(default_factory=list)
+    # Removed context paths. Older solution archives default to no deletions.
+    deleted_files: list[str] = Field(default_factory=list)
 
 
 class PatchSolution(Solution):
@@ -275,6 +362,9 @@ class SanitizerResult(BaseModel):
 
 
 class GradedSolution(BaseModel):
+    # Preserve invalid timing evidence when saved; JSON null would look unmeasured on reload.
+    model_config = ConfigDict(ser_json_inf_nan="strings")
+
     task_id: str
     passed: bool
     skipped: bool
@@ -289,6 +379,42 @@ class GradedSolution(BaseModel):
     baseline_time: float | None = None
     speedup: float | None = None
     sanitizer_result: SanitizerResult | None = None
+
+    @computed_field
+    @property
+    def performance_status(
+        self,
+    ) -> Literal["not_measured", "invalid", "correctness_failed", "below_target", "target_met"] | None:
+        """Judge an explicit speed target without changing correctness in ``passed``.
+
+        Timing comes from the task's benchmark and checker; this does not validate
+        which work was timed. Missing or failed measurements are not below-target results.
+        """
+        if self.problem.required_speedup is None:
+            return None
+        if self.skipped:
+            return "not_measured"
+        if not self.passed:
+            return "correctness_failed"
+        if self.benchmark_output is not None or (
+            self.sanitizer_result is not None and self.sanitizer_result.status != SanitizerStatus.PASSED
+        ):
+            return "invalid"
+        if self.solution_time is None or self.baseline_time is None:
+            return "not_measured"
+        if any(not math.isfinite(t) or t <= 0 for t in (self.solution_time, self.baseline_time)):
+            return "invalid"
+        speedup = self.baseline_time / self.solution_time
+        if not math.isfinite(speedup) or speedup <= 0:
+            return "invalid"
+        return "target_met" if speedup >= self.problem.required_speedup else "below_target"
+
+    @computed_field
+    @property
+    def performance_passed(self) -> bool | None:
+        """Combined correctness and target success, or None for tasks without a target."""
+        status = self.performance_status
+        return None if status is None else status == "target_met"
 
     @property
     def sm_throughput(self) -> float | None:

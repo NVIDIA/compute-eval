@@ -68,3 +68,7 @@ runs/
 # macOS metadata
 .DS_Store
 **/.DS_Store
+
+# Problem folders keep source files in lib/ and runs/ directories.
+!data/**/lib/
+!data/**/runs/

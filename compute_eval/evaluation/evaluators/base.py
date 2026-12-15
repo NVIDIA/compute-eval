@@ -21,22 +21,11 @@ from compute_eval.evaluation.sanitizer import (
     problem_declares_target_coverage,
     run_compute_sanitizer,
 )
-from compute_eval.utils.eval_utils import GpuInfo, parse_semver
+from compute_eval.utils.eval_utils import GpuInfo, has_enough_gpu_memory, parse_semver
 from compute_eval.utils.parsing import get_most_likely_language
+from compute_eval.utils.workspace_paths import resolve_workspace_path, touches_hidden_tests
 
 SOURCE_ENCODING = "utf-8"
-
-
-def resolve_workspace_path(work_dir: Path, file_path: str) -> Path:
-    if Path(file_path).is_absolute():
-        raise ValueError(f"Absolute file paths are not allowed: {file_path}")
-    if ".." in Path(file_path).parts:
-        raise ValueError(f"Parent directory segments are not allowed: {file_path}")
-
-    workspace_root = work_dir.resolve()
-    target_path = (workspace_root / file_path).resolve(strict=False)
-    target_path.relative_to(workspace_root)
-    return target_path
 
 
 def find_missing_source_references(
@@ -505,6 +494,9 @@ class SolutionEvaluator(ABC):
         Returns:
             is_valid
         """
+        if not has_enough_gpu_memory(problem.min_gpu_memory_gib, self._gpu_info):
+            return False
+
         # If there is no compute capability requirement then we assert that there cannot be a datacenter GPU requirement
         if problem.compute_capability is None:
             return True
@@ -556,14 +548,34 @@ class SolutionEvaluator(ABC):
             return False, "[VALIDATION ERROR] Solution failed validation checks."
 
         if isinstance(solution, FileSolution):
-            if not solution.files:
+            if not solution.files and not solution.deleted_files:
                 return False, "[VALIDATION ERROR] Solution failed validation checks."
             try:
+                root = resolve_workspace_path(Path("/tmp"), ".")
                 solution_paths = {resolve_workspace_path(Path("/tmp"), file.path) for file in solution.files}
                 test_paths = {resolve_workspace_path(Path("/tmp"), file.path) for file in problem.test_files}
+                context_paths = {resolve_workspace_path(Path("/tmp"), file.path) for file in problem.context_files}
+                deleted_paths = {resolve_workspace_path(Path("/tmp"), path) for path in solution.deleted_files}
             except ValueError:
                 return False, "[VALIDATION ERROR] Solution failed validation checks."
             if len(solution_paths) != len(solution.files) or solution_paths & test_paths:
+                return False, "[VALIDATION ERROR] Solution failed validation checks."
+            if (
+                root in (solution_paths | deleted_paths)
+                or len(deleted_paths) != len(solution.deleted_files)
+                or deleted_paths & (solution_paths | test_paths)
+            ):
+                return False, "[VALIDATION ERROR] Solution failed validation checks."
+            # A hidden test owns its directory, including helper files supplied by a solution.
+            # A test at workspace root protects only itself, not all public source files.
+            if any(touches_hidden_tests(path, test_paths, root) for path in solution_paths | deleted_paths):
+                return False, "[VALIDATION ERROR] Solution failed validation checks."
+            # Deletions name files. Reject a directory before workspace construction can unlink it.
+            if any(
+                deleted in path.parents
+                for deleted in deleted_paths
+                for path in context_paths | solution_paths | test_paths
+            ):
                 return False, "[VALIDATION ERROR] Solution failed validation checks."
         elif isinstance(solution, PatchSolution):
             raise NotImplementedError("Patch solutions are not supported by this evaluator.")
@@ -585,6 +597,11 @@ class SolutionEvaluator(ABC):
             file_path = resolve_workspace_path(workdir_path, cf.path)
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text(cf.content)
+
+        # Apply file deletions before restoring the private test files. Never remove directories.
+        if isinstance(solution, FileSolution):
+            for deleted in solution.deleted_files:
+                resolve_workspace_path(workdir_path, deleted).unlink(missing_ok=True)
 
         # Write test files (private) from Problem to workdir
         for tf in problem.test_files:

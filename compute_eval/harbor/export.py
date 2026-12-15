@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import compute_eval
-from compute_eval.data.data_model import FileSolution, Problem, ReleaseVersion
+from compute_eval.data.data_model import INTERNAL_RELEASE, FileSolution, Problem
 from compute_eval.data.data_pack import open_problem_datapack
 from compute_eval.harbor.workspace import (
     WORKDIR,
@@ -39,7 +39,7 @@ from compute_eval.harbor.workspace import (
     safe_name,
     write_problem_workspace,
 )
-from compute_eval.utils.eval_utils import GpuInfo, parse_semver
+from compute_eval.utils.eval_utils import GpuInfo, has_enough_gpu_memory, parse_semver
 
 LOGGER = logging.getLogger(__name__)
 
@@ -76,6 +76,10 @@ class TaskOptions:
     # Profiler the grader times the solution and the baseline with, for problems that have a benchmark
     # command. The image must hold it (Dockerfile.eval builds the CUPTI one). None turns timing off.
     profile_mode: str | None = "cupti"
+    # Recorded in each task's [metadata], so scores from the exported tasks can be labeled with the
+    # release and with how its problems were chosen ("default", "all" or "custom").
+    release: str | None = None
+    selection: str | None = None
 
 
 def timed(problem: Problem, options: TaskOptions) -> bool:
@@ -99,6 +103,8 @@ def task_toml(problem: Problem, options: TaskOptions) -> str:
     # and the evaluator decides on the GPU it finds. A deployment that must route by GPU type adds it.
     metadata = {
         "compute_eval_task_id": problem.task_id,
+        "compute_eval_release": options.release,
+        "compute_eval_selection": options.selection,
         "group": problem.group,
         "type": problem.type,
         "min_cuda_toolkit": problem.min_cuda_toolkit,
@@ -221,8 +227,11 @@ def runs_on(problem: Problem, gpu: GpuInfo | None) -> bool:
     """Whether the evaluator would run a problem on a GPU. No GPU means no filter.
 
     This is the evaluator's own rule (BaseEvaluator._validate_cc): the GPU's compute capability must
-    be the problem's or newer, and a datacenter GPU where the problem asks for one.
+    be the problem's or newer, a datacenter GPU where the problem asks for one, and enough GPU memory
+    when both the problem's minimum and the GPU's memory are known.
     """
+    if not has_enough_gpu_memory(problem.min_gpu_memory_gib, gpu):
+        return False
     required = parse_semver(problem.compute_capability)
     if gpu is None or required is None:
         return True
@@ -248,8 +257,13 @@ def select_problems(
             runnable.append(problem)
         else:
             datacenter = ", datacenter GPU" if problem.requires_datacenter_gpu else ""
+            memory = f", {problem.min_gpu_memory_gib:g} GiB of GPU memory" if problem.min_gpu_memory_gib else ""
             LOGGER.info(
-                "Skipping %s: needs compute capability %s%s", problem.task_id, problem.compute_capability, datacenter
+                "Skipping %s: needs compute capability %s%s%s",
+                problem.task_id,
+                problem.compute_capability,
+                datacenter,
+                memory,
             )
     return runnable
 
@@ -275,9 +289,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--release",
-        default=ReleaseVersion.V2026_2.value,
-        choices=[release.value for release in ReleaseVersion if release is not ReleaseVersion.INTERNAL],
-        help="The published release to export, downloaded from Hugging Face.",
+        help="The published release to export, such as 2026-2, downloaded from Hugging Face. "
+        "Omit for the current release.",
+    )
+    parser.add_argument(
+        "--hf-revision",
+        metavar="REVISION",
+        help="Power users: pin the Hugging Face dataset to this commit hash, branch, or tag for "
+        "bit-exact reproducibility. Combine with --release to export that release as of this revision.",
     )
     parser.add_argument("--output-dir", required=True, help="New or empty directory for the exported task folders.")
     parser.add_argument(
@@ -287,7 +306,25 @@ def main(argv: list[str] | None = None) -> None:
         "packages (docker/Dockerfile.eval --target grader). Pin it by digest.",
     )
     parser.add_argument("--agent-timeout", type=float, default=DEFAULT_AGENT_TIMEOUT_SEC)
-    parser.add_argument("--group", action="append", help="Only export this group. Repeat for several.")
+    parser.add_argument(
+        "--include",
+        "--group",
+        dest="group",
+        action="append",
+        metavar="GROUP",
+        help="Export only this group, instead of the release's default selection. Repeat for several.",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        metavar="GROUP",
+        help="Leave this group out of the release's default selection (or of every problem with --all-groups).",
+    )
+    parser.add_argument(
+        "--all-groups",
+        action="store_true",
+        help="Export every problem in the release, instead of its default selection.",
+    )
     parser.add_argument("--task-id", action="append", help="Only export this task id. Repeat for several.")
     parser.add_argument(
         "--gpu-compute-capability",
@@ -312,12 +349,29 @@ def main(argv: list[str] | None = None) -> None:
     elif args.datacenter_gpu:
         parser.error("--datacenter-gpu needs --gpu-compute-capability")
 
-    with open_problem_datapack(ReleaseVersion(args.release), include=args.group) as datapack:
+    if args.release == INTERNAL_RELEASE:
+        parser.error("--release internal is the unreleased authoring set; export a published release")
+
+    # Whoever runs the exported tasks runs all of them, so the selection is made here. A
+    # default selection this harness cannot read stops the export rather than exporting everything.
+    with open_problem_datapack(
+        args.release,
+        hf_revision=args.hf_revision,
+        include=args.group,
+        exclude=args.exclude,
+        all_groups=args.all_groups,
+        strict_default=True,
+    ) as datapack:
         problems = list(datapack.read_items())
+        release = datapack.metadata.release
+        selection = datapack.selection
+    LOGGER.info("Exporting %s", selection.summary(release, len(problems)))
     selected = select_problems(problems, task_ids=args.task_id or (), gpu=gpu)
     options = TaskOptions(
         image=args.image,
         agent_timeout_sec=args.agent_timeout,
+        release=release,
+        selection=selection.kind,
     )
     task_dirs = write_dataset(selected, Path(args.output_dir).expanduser(), options)
     LOGGER.info("Wrote %d of %d tasks to %s", len(task_dirs), len(problems), args.output_dir)

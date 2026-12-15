@@ -49,6 +49,7 @@ import numpy as np
 import tqdm
 
 from compute_eval.data.data_model import (
+    INTERNAL_RELEASE,
     PROBLEM_SCHEMA_VERSION,
     SOLUTION_SCHEMA_VERSION,
     FileSolution,
@@ -143,9 +144,10 @@ def _empty_solution(task_id: str, datapack_name: str) -> FileSolution:
 
 
 def evaluate_functional_correctness(
-    release: ReleaseVersion,
+    release: ReleaseVersion | None,
     solutions_datapack: str,
     problems_source: str | None = None,
+    hf_revision: str | None = None,
     mode: Literal["podman", "local"] | None = None,
     profile_mode: str | None = None,
     k: tuple[int] | int = 1,
@@ -158,11 +160,15 @@ def evaluate_functional_correctness(
     Evaluates the functional correctness of generated solutions and writes results.
 
     Args:
-        release (ReleaseVersion): The release version to evaluate solutions for.
+        release (ReleaseVersion | None): The release to evaluate solutions for, such as "2026-2". None means
+            the current release on HuggingFace (or every problem, for a directory problems_source). The
+            solutions datapacks must have been generated for the release that loads.
         solutions_datapack (str): Path to a directory holding solutions datapacks or a single solutions datapack to evaluate.
         problems_source (str | None): Where to load problems from. When None (default), problems are loaded from
             HuggingFace (nvidia/compute-eval). A path ending in '.tar.gz' opens that datapack directly.
             Any other path is treated as a directory of YAML problem specs.
+        hf_revision (str | None): Pin the HuggingFace dataset to this commit hash, branch, or tag. Power-user
+            option for bit-exact reproducibility; only used when problems_source is None.
         mode (Literal["podman", "local"] | None): Evaluation execution mode. Must be set to 'podman' or 'local' to allow execution.
         profile_mode (str | None): Profiling mode for performance analysis of problems that support it. Can be 'cupti', 'ncu', or none.
         k (Tuple[int] | int): Tuple of k values for evaluation or single k value (default: 1).
@@ -196,9 +202,13 @@ def evaluate_functional_correctness(
 
     solutions = []
     groups = None
+    # How each solutions archive chose its problems (None before 2026.3).
+    selections: list[dict[str, Any] | None] = []
+    solution_releases: dict[str, ReleaseVersion] = {}
     for path in datapacks:
         with SolutionDatapack(path) as datapack:
-            if datapack.metadata.release != release:
+            solution_releases[path] = datapack.metadata.release
+            if release is not None and datapack.metadata.release != release:
                 raise ValueError(
                     f"Solutions datapack release {datapack.metadata.release} does not match expected release {release} for datapack {path}."
                 )
@@ -206,6 +216,7 @@ def evaluate_functional_correctness(
             print(f"Reading solutions from {path}...")
             solutions.extend(datapack.read_items())
 
+            selections.append(datapack.metadata.selection)
             if groups is None:
                 groups = datapack.metadata.groups
             elif set(groups) != set(datapack.metadata.groups):
@@ -219,11 +230,25 @@ def evaluate_functional_correctness(
                     f"One or more solutions in {path} do not match the expected schema version {SOLUTION_SCHEMA_VERSION}."
                 )
 
-    problems_ctx = open_problem_datapack(release, problems_source, include=groups)
+    # Evaluate exactly the groups the solutions were generated for, never the release's
+    # default selection: a problem loaded without a solution is graded as a failure.
+    problems_ctx = open_problem_datapack(
+        release, problems_source, hf_revision=hf_revision, include=groups, all_groups=not groups
+    )
 
     with problems_ctx as datapack:
         print("Reading problems...")
         problems = list(datapack.read_items())
+
+        if release is None and datapack.metadata.release != INTERNAL_RELEASE:
+            loaded_release = datapack.metadata.release
+            for path, solution_release in solution_releases.items():
+                if solution_release != loaded_release:
+                    raise ValueError(
+                        f"Solutions datapack {path} is for release {solution_release}, but no release was "
+                        f"specified and the current release is {loaded_release}. Pass "
+                        f"--release={solution_release} to evaluate it against the problems it was generated for."
+                    )
 
         if len(problems) == 0:
             raise ValueError(
@@ -294,8 +319,9 @@ def evaluate_functional_correctness(
         # Calculate per-group metrics
         metrics_by_group = estimate_metrics_by_group(results, k_vals)
 
-        # Calculate performance metrics if profiling was enabled
-        performance_metrics = estimate_performance_metrics(results) if profile_mode else None
+        # Explicit targets must report missing/failed measurements even without a profiler.
+        report_performance = profile_mode or any(r.problem.required_speedup is not None for r in results)
+        performance_metrics = estimate_performance_metrics(results) if report_performance else None
 
         write_metrics(
             results,
@@ -304,6 +330,8 @@ def evaluate_functional_correctness(
             performance_metrics,
             groups,
             metrics_by_group,
+            # Reported only when every archive agrees, so a score is never mislabeled.
+            selections[0] if selections and all(s == selections[0] for s in selections) else None,
         )
 
 
@@ -406,6 +434,7 @@ def write_metrics(
     performance_metrics: dict[str, Any] | None = None,
     groups: list[ValidGroup] | None = None,
     metrics_by_group: dict[str, dict[str, float]] | None = None,
+    selection: dict[str, Any] | None = None,
 ) -> None:
     """
     Writes the metrics to a file and prints consolidated output.
@@ -416,6 +445,8 @@ def write_metrics(
         results_file (str): Path to the output results file.
         performance_metrics (dict[str, Any] | None): Performance metrics.
         groups (list[ValidGroup] | None): List of groups evaluated or None.
+        selection (dict | None): How the solutions' problems were chosen, such as the
+            release's default selection; None when not recorded.
 
     Returns:
         None
@@ -440,6 +471,9 @@ def write_metrics(
     if groups is not None:
         output["groups"] = groups
 
+    if selection is not None:
+        output["selection"] = selection
+
     if metrics_by_group is not None:
         output["metrics_by_group"] = metrics_by_group
 
@@ -460,19 +494,37 @@ def estimate_performance_metrics(results: list[GradedSolution]) -> dict[str, dic
         dict[str, dict[str, float | int]]: A dictionary containing performance metrics.
     """
 
+    # For explicit targets, only successful measurements belong in timing aggregates.
+    # Keep the legacy aggregate behavior for tasks without a target.
+    measured_results = [
+        r
+        for r in results
+        if r.problem.required_speedup is None or r.performance_status in ("below_target", "target_met")
+    ]
+
     def get_valid_values(field_getter) -> list[float]:
         """Extract valid (passed, non-null, non-NaN) values from results."""
         # noinspection PyUnboundLocalVariable
-        return [value for r in results if r.passed and (value := field_getter(r)) is not None and not math.isnan(value)]
+        return [
+            value
+            for r in measured_results
+            if r.passed and (value := field_getter(r)) is not None and not math.isnan(value)
+        ]
 
     # Collect valid metrics
     valid_solution_times = get_valid_values(lambda r: r.solution_time)
     valid_sm_throughputs = get_valid_values(lambda r: r.sm_throughput)
     valid_dram_throughputs = get_valid_values(lambda r: r.dram_throughput)
-    valid_speedups = get_valid_values(lambda r: r.speedup)
+    valid_speedups = get_valid_values(
+        lambda r: r.speedup if r.problem.required_speedup is None else r.baseline_time / r.solution_time
+    )
 
     # Count invalid/skipped
-    invalid_count = sum(1 for r in results if not r.passed or r.solution_time is None)
+    invalid_count = (
+        len(results)
+        - len(measured_results)
+        + sum(1 for r in measured_results if not r.passed or r.solution_time is None)
+    )
 
     metrics: dict[str, Any] = {
         "performance_analysis": {
@@ -488,6 +540,16 @@ def estimate_performance_metrics(results: list[GradedSolution]) -> dict[str, dic
             ),
         }
     }
+
+    required_results = [r for r in results if r.problem.required_speedup is not None]
+    if required_results:
+        metrics["performance_outcomes"] = {
+            "sample_count": len(required_results),
+            **{
+                status: sum(r.performance_status == status for r in required_results)
+                for status in ("not_measured", "invalid", "correctness_failed", "below_target", "target_met")
+            },
+        }
 
     # Add baseline comparison metrics if speedups are available
     if valid_speedups:

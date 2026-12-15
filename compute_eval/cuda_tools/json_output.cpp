@@ -6,6 +6,7 @@
 namespace ProfileWrapper {
 
 void WriteJson(FILE* out) {
+    std::lock_guard<std::mutex> lock(ProfilerState::GetActivityMutex());
     const auto& kernel_stats = ProfilerState::GetKernelStats();
     const auto& memcpy_records = ProfilerState::GetMemcpyRecords();
     const auto& nvtx_range_stats = ProfilerState::GetNvtxRangeStats();

@@ -3,10 +3,29 @@ import importlib.resources as pkg_resources
 import os
 from collections.abc import Collection
 from pathlib import Path
+from threading import local
 
 import yaml
 from tree_sitter import Language, Node, Parser
-from tree_sitter_language_pack import get_language, get_parser
+from tree_sitter_language_pack import Pack
+
+
+class _ParserState(local):
+    def __init__(self):
+        self.pack: Pack | None = None
+        self.languages: dict[str, Language] = {}
+        self.parsers: dict[str, Parser] = {}
+
+
+_parser_state = _ParserState()
+
+
+def _language_pack() -> Pack:
+    """The Python Pack binding and mutable parsers belong to their creating thread."""
+    if _parser_state.pack is None:
+        _parser_state.pack = Pack.new()
+    return _parser_state.pack
+
 
 # (tree sitter name, linguist name, codemirror mime type, popularity rank) tuples.
 # Source of tree sitter names:
@@ -202,36 +221,34 @@ class ParseableLanguage:
         self.known_files = frozenset(known_files)
         self.alt_known_files = frozenset(alt_known_files)
         self.popularity_rank = popularity_rank
-        self._language = None
-        self._parser = None
 
     def get_language(self) -> Language:
         """
         Get the tree-sitter Language object for this language.
 
         The Language object is lazily initialized on first access and cached
-        for subsequent calls.
+        for subsequent calls on the same thread.
 
         Returns:
             The tree-sitter Language object for parsing this language.
         """
-        if self._language is None:
-            self._language = get_language(self.treesitter_name)
-        return self._language
+        if self.treesitter_name not in _parser_state.languages:
+            _parser_state.languages[self.treesitter_name] = _language_pack().language(self.treesitter_name)
+        return _parser_state.languages[self.treesitter_name]
 
     def get_parser(self) -> Parser:
         """
         Get the tree-sitter Parser object for this language.
 
         The Parser object is lazily initialized on first access and cached
-        for subsequent calls.
+        for subsequent calls on the same thread.
 
         Returns:
             The tree-sitter Parser object configured for this language.
         """
-        if self._parser is None:
-            self._parser = get_parser(self.treesitter_name)
-        return self._parser
+        if self.treesitter_name not in _parser_state.parsers:
+            _parser_state.parsers[self.treesitter_name] = _language_pack().parser(self.treesitter_name)
+        return _parser_state.parsers[self.treesitter_name]
 
     @staticmethod
     def _accumulate_errors(node: Node, errors: list[tuple[int, int]]):

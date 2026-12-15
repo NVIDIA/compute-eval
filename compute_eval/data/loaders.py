@@ -1,12 +1,13 @@
 import os
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from compute_eval.data.data_model import (
+    KNOWN_GROUPS,
     CudaCppProblem,
     CudaPythonProblem,
     FileSolution,
@@ -22,6 +23,9 @@ from compute_eval.data.metrics_data_model import ProcessTimingMode, TimingModes
 
 
 class ProblemSpecBase(BaseModel):
+    # A key this model does not know is an error, not silently dropped.
+    model_config = ConfigDict(extra="forbid")
+
     task_id: str
     date: str
     prompt: str
@@ -31,15 +35,28 @@ class ProblemSpecBase(BaseModel):
     benchmark_command: str | None = None
     base_image: str | None = None
     timeout_seconds: float | None = None
+    required_speedup: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     source_references: str | list[str] | SourceReferences | None = None
     min_cuda_toolkit: str | None = None
     metadata: Metadata
     compute_capability: str | None = None
+    min_gpu_memory_gib: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     requires_datacenter_gpu: bool = Field(default=False)
     timing_mode: TimingModes = Field(
         default_factory=ProcessTimingMode, description="Method for extracting performance timing from metrics"
     )
     problem_type: Literal["cuda_cpp", "cuda_python"]
+
+    @field_validator("group")
+    @classmethod
+    def _known_group(cls, group: str) -> str:
+        # Loaded datasets accept any well-formed group; authored specs must use one
+        # this harness documents, so a typo cannot quietly start a new group.
+        if group not in KNOWN_GROUPS:
+            raise ValueError(
+                f"Unknown group {group!r}. Add it to KNOWN_GROUPS in data_model.py, or use one of {list(KNOWN_GROUPS)}"
+            )
+        return group
 
 
 class CudaCppProblemSpec(ProblemSpecBase):
@@ -159,12 +176,18 @@ def _find_problem_dirs(root_path: Path) -> Generator[Path, None, None]:
             yield from _find_problem_dirs(subdir)
 
 
-def load_problem_tree(root_path: Path) -> Generator[tuple[Problem, Solution], None, None]:
+def load_problem_tree(
+    root_path: Path, only: Collection[Path] | None = None
+) -> Generator[tuple[Problem, Solution], None, None]:
     """
     Recursively load all problems and solutions from a directory tree.
     Problem directories can be nested at any depth - they are identified by
     containing a problem-spec.yaml file.
     Returns a generator of (Problem, Solution) tuples.
+
+    When ``only`` is given, just the problem directories in it are loaded. A directory
+    in ``only`` that is not a problem directory under ``root_path`` is an error, so a
+    typo cannot quietly shrink the result.
     """
     if not root_path.exists() or not root_path.is_dir():
         raise FileNotFoundError(f"Root directory '{root_path}' not found.")
@@ -175,4 +198,12 @@ def load_problem_tree(root_path: Path) -> Generator[tuple[Problem, Solution], No
         except Exception as e:
             raise RuntimeError(f"Error loading problem from '{path}': {e}") from e
 
-    yield from (_safe_load(problem_dir) for problem_dir in _find_problem_dirs(root_path))
+    wanted = None if only is None else {Path(p).resolve() for p in only}
+    for problem_dir in _find_problem_dirs(root_path):
+        if wanted is not None:
+            if problem_dir.resolve() not in wanted:
+                continue
+            wanted.discard(problem_dir.resolve())
+        yield _safe_load(problem_dir)
+    if wanted:
+        raise FileNotFoundError(f"Not problem directories under '{root_path}': {sorted(str(p) for p in wanted)}")

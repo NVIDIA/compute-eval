@@ -4,6 +4,7 @@
 #include <cupti.h>
 #include <unordered_map>
 #include <vector>
+#include <mutex>
 
 namespace ProfileWrapper {
 
@@ -14,6 +15,10 @@ public:
     static void RecordStartTime();
     static void RecordEndTime();
     static uint64_t GetApplicationDurationNs();
+
+    // Hold while processing an activity buffer or reading statistics by reference.
+    // NVTX callbacks also use it when updating range parent metadata.
+    static std::mutex& GetActivityMutex();
 
     // Kernel statistics
     static std::map<std::string, KernelStats>& GetKernelStats();

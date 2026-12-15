@@ -2,26 +2,38 @@
 #include <cxxabi.h>
 #include <chrono>
 #include <vector>
+#include <mutex>
 
 namespace ProfileWrapper {
 
-// Static storage
-static std::map<std::string, KernelStats> s_kernel_stats;
-static std::vector<MemcpyRecord> s_memcpy_records;
-static std::map<std::string, NvtxRangeStats> s_nvtx_range_stats;
-static std::unordered_map<uint64_t, std::vector<ActiveNvtxRange>> s_thread_active_ranges;
+// CUPTI can call us before global constructors and during process teardown.
+// Keep callback storage (including its mutexes) alive until process exit; the
+// loader's destructor order must not destroy maps while callbacks still use them.
+struct State {
+    std::mutex correlation_mutex;
+    std::mutex activity_mutex;
+    std::map<std::string, KernelStats> s_kernel_stats;
+    std::vector<MemcpyRecord> s_memcpy_records;
+    std::map<std::string, NvtxRangeStats> s_nvtx_range_stats;
+    std::unordered_map<uint64_t, std::vector<ActiveNvtxRange>> s_thread_active_ranges;
+    uint32_t s_next_external_id = 1;
+    std::unordered_map<uint32_t, std::string> s_external_id_to_nvtx_name;
+    std::unordered_map<uint32_t, uint32_t> s_external_id_to_parent_id;
+    std::unordered_map<uint32_t, uint32_t> s_cuda_corr_to_external_id;
+    std::unordered_map<const void*, std::string> s_registered_strings;
+    CUpti_SubscriberHandle s_subscriber = nullptr;
+    uint64_t s_app_start_ns = 0;
+    uint64_t s_app_end_ns = 0;
+};
 
-static uint32_t s_next_external_id = 1;
-static std::unordered_map<uint32_t, std::string> s_external_id_to_nvtx_name;
-static std::unordered_map<uint32_t, uint32_t> s_external_id_to_parent_id;
-static std::unordered_map<uint32_t, uint32_t> s_cuda_corr_to_external_id;
-static std::unordered_map<const void*, std::string> s_registered_strings;
+static State& GetState() {
+    static State* state = new State;
+    return *state;
+}
 
-static CUpti_SubscriberHandle s_subscriber;
-
-// Application lifetime tracking
-static uint64_t s_app_start_ns = 0;
-static uint64_t s_app_end_ns = 0;
+std::mutex& ProfilerState::GetActivityMutex() {
+    return GetState().activity_mutex;
+}
 
 // Helper: Get nanosecond timestamp
 static uint64_t GetTimestampNs() {
@@ -62,25 +74,25 @@ static std::string Demangle(const char* mangled) {
 
 // Lifecycle timing
 void ProfilerState::RecordStartTime() {
-    s_app_start_ns = GetTimestampNs();
+    GetState().s_app_start_ns = GetTimestampNs();
 }
 
 void ProfilerState::RecordEndTime() {
-    s_app_end_ns = GetTimestampNs();
+    GetState().s_app_end_ns = GetTimestampNs();
 }
 
 uint64_t ProfilerState::GetApplicationDurationNs() {
-    return s_app_end_ns - s_app_start_ns;
+    return GetState().s_app_end_ns - GetState().s_app_start_ns;
 }
 
 // Kernel statistics
 std::map<std::string, KernelStats>& ProfilerState::GetKernelStats() {
-    return s_kernel_stats;
+    return GetState().s_kernel_stats;
 }
 
 void ProfilerState::RecordKernelInvocation(const std::string& mangled_name,
                                            const KernelInvocation& invocation) {
-    auto& stats = s_kernel_stats[mangled_name];
+    auto& stats = GetState().s_kernel_stats[mangled_name];
 
     // Set the display name once. count/total_duration are zero-initialized by the
     // struct's default member initializers, so we must NOT reset them here — the
@@ -102,12 +114,12 @@ void ProfilerState::RecordKernelInvocation(const std::string& mangled_name,
 
 // Memory transfers
 std::vector<MemcpyRecord>& ProfilerState::GetMemcpyRecords() {
-    return s_memcpy_records;
+    return GetState().s_memcpy_records;
 }
 
 // Memory transfers - skip NVTX tracking if range is empty
 void ProfilerState::RecordMemcpy(const MemcpyRecord& record) {
-    s_memcpy_records.push_back(record);
+    GetState().s_memcpy_records.push_back(record);
 
     // Only track NVTX breakdown if there's an active range
     if (!record.nvtx_range.empty()) {
@@ -117,14 +129,14 @@ void ProfilerState::RecordMemcpy(const MemcpyRecord& record) {
 
 // NVTX range statistics
 std::map<std::string, NvtxRangeStats>& ProfilerState::GetNvtxRangeStats() {
-    return s_nvtx_range_stats;
+    return GetState().s_nvtx_range_stats;
 }
 
 void ProfilerState::UpdateNvtxRangeStats(const std::string& range_name,
                                          uint64_t kernel_time_ns,
                                          uint64_t memcpy_time_ns,
                                          size_t memcpy_bytes) {
-    auto& stats = s_nvtx_range_stats[range_name];
+    auto& stats = GetState().s_nvtx_range_stats[range_name];
     stats.total_kernel_time_ns += kernel_time_ns;
     stats.total_memcpy_time_ns += memcpy_time_ns;
     stats.total_memcpy_bytes += memcpy_bytes;
@@ -139,91 +151,105 @@ void ProfilerState::UpdateNvtxRangeStats(const std::string& range_name,
 
 void ProfilerState::RecordNvtxWallClockTime(const std::string& range_name,
                                             uint64_t duration_ns) {
-    s_nvtx_range_stats[range_name].total_wall_clock_ns += duration_ns;
+    GetState().s_nvtx_range_stats[range_name].total_wall_clock_ns += duration_ns;
 }
 
 // NVTX thread tracking
 std::unordered_map<uint64_t, std::vector<ActiveNvtxRange>>&
 ProfilerState::GetThreadActiveRanges() {
-    return s_thread_active_ranges;
+    return GetState().s_thread_active_ranges;
 }
 
 // External correlation
 uint32_t ProfilerState::GetNextExternalId() {
-    return s_next_external_id++;
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
+    return GetState().s_next_external_id++;
 }
 
 void ProfilerState::RegisterExternalId(uint32_t external_id, const std::string& nvtx_name,
                                        uint32_t parent_id) {
-    s_external_id_to_nvtx_name[external_id] = nvtx_name;
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
+    GetState().s_external_id_to_nvtx_name[external_id] = nvtx_name;
     if (parent_id != 0) {
-        s_external_id_to_parent_id[external_id] = parent_id;
+        GetState().s_external_id_to_parent_id[external_id] = parent_id;
     }
 }
 
 std::string ProfilerState::GetNvtxNameForExternalId(uint32_t external_id) {
-    auto it = s_external_id_to_nvtx_name.find(external_id);
-    return (it != s_external_id_to_nvtx_name.end()) ? it->second : "";
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
+    auto it = GetState().s_external_id_to_nvtx_name.find(external_id);
+    return (it != GetState().s_external_id_to_nvtx_name.end()) ? it->second : "";
 }
 
 uint32_t ProfilerState::GetParentExternalId(uint32_t external_id) {
-    auto it = s_external_id_to_parent_id.find(external_id);
-    return (it != s_external_id_to_parent_id.end()) ? it->second : 0;
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
+    auto it = GetState().s_external_id_to_parent_id.find(external_id);
+    return (it != GetState().s_external_id_to_parent_id.end()) ? it->second : 0;
 }
 
 std::vector<std::string> ProfilerState::GetNvtxChainForCudaCorrelation(uint32_t cuda_corr_id) {
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
     std::vector<std::string> chain;
-    auto it = s_cuda_corr_to_external_id.find(cuda_corr_id);
-    if (it == s_cuda_corr_to_external_id.end()) return chain;
+    auto it = GetState().s_cuda_corr_to_external_id.find(cuda_corr_id);
+    if (it == GetState().s_cuda_corr_to_external_id.end()) return chain;
 
     uint32_t ext_id = it->second;
     while (ext_id != 0) {
-        std::string name = GetNvtxNameForExternalId(ext_id);
-        if (!name.empty()) chain.push_back(name);
-        ext_id = GetParentExternalId(ext_id);
+        auto name = GetState().s_external_id_to_nvtx_name.find(ext_id);
+        if (name != GetState().s_external_id_to_nvtx_name.end() && !name->second.empty()) {
+            chain.push_back(name->second);
+        }
+        auto parent = GetState().s_external_id_to_parent_id.find(ext_id);
+        ext_id = parent != GetState().s_external_id_to_parent_id.end() ? parent->second : 0;
     }
     return chain;
 }
 
 void ProfilerState::SetNvtxRangeParent(const std::string& range_name,
                                        const std::string& parent_name) {
-    auto& stats = s_nvtx_range_stats[range_name];
+    std::lock_guard<std::mutex> lock(GetActivityMutex());
+    auto& stats = GetState().s_nvtx_range_stats[range_name];
     if (stats.parent_range.empty()) {
         stats.parent_range = parent_name;
     }
 }
 
 void ProfilerState::MapCudaCorrelationToExternal(uint32_t cuda_corr_id, uint32_t external_id) {
-    s_cuda_corr_to_external_id[cuda_corr_id] = external_id;
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
+    GetState().s_cuda_corr_to_external_id[cuda_corr_id] = external_id;
 }
 
 std::string ProfilerState::GetNvtxNameForCudaCorrelation(uint32_t cuda_corr_id) {
-    auto it = s_cuda_corr_to_external_id.find(cuda_corr_id);
-    if (it != s_cuda_corr_to_external_id.end()) {
-        return GetNvtxNameForExternalId(it->second);
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
+    auto it = GetState().s_cuda_corr_to_external_id.find(cuda_corr_id);
+    if (it != GetState().s_cuda_corr_to_external_id.end()) {
+        auto name = GetState().s_external_id_to_nvtx_name.find(it->second);
+        return name != GetState().s_external_id_to_nvtx_name.end() ? name->second : "";
     }
     return "";
 }
 
 // Registered-string interning
 void ProfilerState::RegisterNvtxString(const void* handle, const std::string& str) {
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
     if (handle != nullptr) {
-        s_registered_strings[handle] = str;
+        GetState().s_registered_strings[handle] = str;
     }
 }
 
 std::string ProfilerState::GetNvtxStringForHandle(const void* handle) {
-    auto it = s_registered_strings.find(handle);
-    return (it != s_registered_strings.end()) ? it->second : "";
+    std::lock_guard<std::mutex> lock(GetState().correlation_mutex);
+    auto it = GetState().s_registered_strings.find(handle);
+    return (it != GetState().s_registered_strings.end()) ? it->second : "";
 }
 
 // CUPTI subscriber
 void ProfilerState::SetSubscriber(CUpti_SubscriberHandle handle) {
-    s_subscriber = handle;
+    GetState().s_subscriber = handle;
 }
 
 CUpti_SubscriberHandle ProfilerState::GetSubscriber() {
-    return s_subscriber;
+    return GetState().s_subscriber;
 }
 
 } // namespace ProfileWrapper

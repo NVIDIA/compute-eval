@@ -197,6 +197,8 @@ def _trial_usage_record(
         token_usage_by_step=_token_usage_by_step(attempt.trajectory, model_name),
         skills_loaded=list(run.skills_loaded),
         tool_counts=_tool_counts(attempt.trajectory),
+        reasoning_effort=attempt.reasoning_effort,
+        image=run.image,
     )
 
 

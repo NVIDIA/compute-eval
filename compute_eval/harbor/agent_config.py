@@ -6,7 +6,7 @@ from typing import Any
 
 from harbor.models.trial.config import AgentConfig
 
-from compute_eval.harbor import opencode
+from compute_eval.harbor import agents, opencode
 
 CLAUDE_CODE_MAX_TURNS = "500"
 OPENCODE_OUTPUT_TOKEN_MAX = "128000"
@@ -69,6 +69,15 @@ def resolve_agent_config(args: Namespace) -> AgentConfig:
             "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX", OPENCODE_OUTPUT_TOKEN_MAX
         )
         agent_import_path = opencode.AGENT_IMPORT_PATH
+    elif args.agent in agents.IMPORT_PATHS:
+        agent_import_path = agents.IMPORT_PATHS[args.agent]
+
+    # --reasoning-effort sets the agent's own reasoning_effort option. Unset, the agent uses its default.
+    if (effort := getattr(args, "reasoning_effort", None)) is not None:
+        agent_kwargs["reasoning_effort"] = effort
+    # --api-style sets Pi's model_api option. Pi needs it for a custom endpoint (a base URL).
+    if (api_style := getattr(args, "api_style", None)) is not None:
+        agent_kwargs["model_api"] = api_style
 
     _forward_requested_env(args, agent_env)
 
